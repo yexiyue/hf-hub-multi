@@ -903,12 +903,12 @@ impl<T: RepoType> HFRepository<T> {
             self.http_download_to_file(&url, &incomplete_path, &params.filename, http_file_size, &params.progress)
                 .await?;
         }
-        if commit_hash.len() == 40 || xet_hash_present {
-            if let Err(error) = crate::transfer::verify(&incomplete_path, &etag).await {
-                crate::transfer::clear_checkpoint(&incomplete_path)?;
-                std::fs::File::create(&incomplete_path)?;
-                return Err(error);
-            }
+        if (commit_hash.len() == 40 || xet_hash_present)
+            && let Err(error) = crate::transfer::verify(&incomplete_path, &etag).await
+        {
+            crate::transfer::clear_checkpoint(&incomplete_path)?;
+            std::fs::File::create(&incomplete_path)?;
+            return Err(error);
         }
         params.progress.emit(DownloadEvent::Progress {
             files: vec![FileProgress {

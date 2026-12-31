@@ -8,3 +8,5 @@ target
 runslow
 docs/superpowers
 wasm/smoke/pkg/
+
+.cache/

@@ -1,4 +1,7 @@
-//! # hf-hub
+//! # hf-hub-multi
+//!
+//! Independent Apache-2.0 distribution. See [verified multi-source downloads](repository::pinned)
+//! for native file transfers and the shared cache. Normal Hub requests use only your configured endpoint.
 //!
 //! Async Rust client for the [Hugging Face Hub API](https://huggingface.co/docs/hub/api) —
 //! the Rust counterpart to the Python [`huggingface_hub`](https://github.com/huggingface/huggingface_hub) library.
@@ -152,7 +155,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! hf-hub = { version = "1", features = ["blocking"] }
+//! hf-hub = { package = "hf-hub-multi", version = "0.1", features = ["blocking"] }
 //! ```
 //!
 //! ```rust,no_run

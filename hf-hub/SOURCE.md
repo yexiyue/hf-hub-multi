@@ -1,13 +1,13 @@
-# hf-hub fork provenance
+# Provenance
 
-Upstream: https://github.com/huggingface/hf-hub at
-`dcf865adacf7cbb750038d6521deb16c670ffd42` (hf-hub 1.0.0), Apache-2.0.
-Fork: https://github.com/yexiyue/hf-hub, branch `codex/pinned-file-transfers`.
-Consumers pin a full Git revision. See the repository's `FORK.md` for the patch inventory,
-validation and crates.io publication restrictions.
+This independent Apache-2.0 distribution contains modified source from
+[huggingface/hf-hub at 90ecc8b](https://github.com/huggingface/hf-hub/tree/90ecc8b43be43eab2dee73ca5d717c948b1db2d7)
+and the resumable transfer work in
+[yexiyue/hf-hub at 578450c](https://github.com/yexiyue/hf-hub/tree/578450c65e185e6ba28216d02a7a4072ead993c7).
+The merge and both histories are retained. This is not an official Hugging Face release.
 
-This fork adds HTTP selection/fallback, resumable HTTP and Xet transfers, validated range checkpoints
-and metadata redirect handling. It uses hf-xet >=1.8 unordered streams, tracks actual offsets and
-persists only confirmed contiguous prefixes in each checkpoint chunk. Unmarked sparse files are
-not treated as resumable prefixes. It preserves upstream cache layout and blob locks, and keeps
-reconstruction progress distinct from network transfer progress. Apache-2.0 is included alongside.
+The changes cover explicit anonymous access, mirror metadata, HTTP/Xet range scheduling,
+checkpoints, progress, pinned integrity verification, platform resolvers, blocking and
+asynchronous verified downloads, packaging, tests and documentation. The standard API and
+cache code are kept in this crate because the upstream cache lock, snapshot and Xet session
+APIs are private. The original CLI and infrastructure are outside this distribution.

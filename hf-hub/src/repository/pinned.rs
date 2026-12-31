@@ -5,9 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use reqwest::{StatusCode, Url};
-use sha1::Sha1;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncReadExt;
 
 use super::files::{extract_commit_hash, extract_etag, extract_file_size, extract_xet_hash};
 use super::{HFRepository, RepoType};
@@ -15,8 +13,12 @@ use crate::cache::storage as cache;
 use crate::error::{HFError, HFResult, NotFoundContext};
 use crate::transfer::{self, HttpSource};
 
+mod integrity;
 mod platform;
+mod routing;
+use integrity::verify;
 pub use platform::{Platform, PlatformFile};
+pub use routing::FileSource;
 
 /// A trusted immutable model file. The optional Git object id is for ordinary
 /// Git blobs. LFS weights use the manifest SHA-256 as the content address.
@@ -29,11 +31,23 @@ pub struct PinnedFile<'a> {
     pub git_blob: Option<&'a str>,
 }
 
-#[derive(Clone, Copy, Default)]
+/// Primary Hub transport policy. Static Hub-compatible endpoints require explicit opt-in.
+#[derive(Clone, Copy)]
 pub struct PinnedOptions {
+    /// Permit an anonymous primary without Hub metadata. Independent of URL scheme.
     pub allow_plain_http: bool,
     pub use_xet: bool,
     pub http_fallback: bool,
+}
+
+impl Default for PinnedOptions {
+    fn default() -> Self {
+        Self {
+            allow_plain_http: false,
+            use_xet: true,
+            http_fallback: true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,7 +65,9 @@ pub enum Phase {
 /// This is not wire usage and can differ from reconstructed length.
 #[derive(Clone, Copy, Debug)]
 pub struct Sample {
-    /// Named platform for the current payload, absent for the configured Hub.
+    /// Position in the supplied source list. None for the primary or a cache hit.
+    pub source_index: Option<usize>,
+    /// Named platform, absent for direct URLs and the configured Hub.
     pub platform: Option<Platform>,
     pub phase: Phase,
     pub attempt: u32,
@@ -79,6 +95,7 @@ impl Attempt {
             observe: self.observe.clone(),
             sample: Sample {
                 phase,
+                source_index: None,
                 platform: None,
                 attempt: self.sample.attempt + 1,
                 output_timeout,
@@ -110,7 +127,6 @@ impl Attempt {
 
 struct Resolved {
     body: String,
-    etag: String,
     plain: bool,
     xet: Option<String>,
 }
@@ -193,18 +209,16 @@ impl<T: RepoType> HFRepository<T> {
             }
             return Ok(Resolved {
                 body: response.url().to_string(),
-                etag: file.git_blob.unwrap_or(file.sha256).into(),
                 plain: true,
                 xet: None,
             });
         }
         let etag = etag.ok_or_else(|| HFError::malformed_response("missing pinned etag"))?;
-        if etag != file.sha256 && !cache::is_commit_hash(&etag) || file.git_blob.is_some_and(|v| v != etag) {
+        if etag != file.git_blob.unwrap_or(file.sha256) {
             return Err(HFError::IntegrityMismatch);
         }
         Ok(Resolved {
             body: transfer::body_url(&response)?,
-            etag,
             plain: false,
             xet: extract_xet_hash(&response),
         })
@@ -218,7 +232,7 @@ impl<T: RepoType> HFRepository<T> {
         options: PinnedOptions,
         observe: impl Fn(Sample) + Send + Sync + 'static,
     ) -> HFResult<PathBuf> {
-        self.download_pinned_with_platforms(file, options, &[], observe).await
+        self.download_verified(file, options, &[], observe).await
     }
 
     /// Race vetted anonymous weight routes, retaining the original Hub identity and
@@ -230,6 +244,23 @@ impl<T: RepoType> HFRepository<T> {
         routes: &[PlatformFile<'_>],
         observe: impl Fn(Sample) + Send + Sync + 'static,
     ) -> HFResult<PathBuf> {
+        check_count(routes.len())?;
+        let sources = routes.iter().copied().map(FileSource::Platform).collect::<Vec<_>>();
+        self.download_verified(file, options, &sources, observe).await
+    }
+
+    /// Fetch a verified file into the shared Hub cache. Up to eight alternative
+    /// sources may compete for large LFS files on an explicitly anonymous client.
+    /// A valid cache hit requires no network. Dropping the future cancels the
+    /// transfer and retains durable ranges for the next call.
+    pub async fn download_verified(
+        &self,
+        file: PinnedFile<'_>,
+        options: PinnedOptions,
+        routes: &[FileSource<'_>],
+        observe: impl Fn(Sample) + Send + Sync + 'static,
+    ) -> HFResult<PathBuf> {
+        check_count(routes.len())?;
         let routed = !routes.is_empty();
         let client = &self.hf_client;
         validate(file, &self.owner, &self.name, client.endpoint())?;
@@ -251,6 +282,7 @@ impl<T: RepoType> HFRepository<T> {
             network: Arc::new(AtomicU64::new(0)),
             sample: Sample {
                 attempt: 0,
+                source_index: None,
                 platform: None,
                 phase: Phase::Connecting,
                 network: None,
@@ -263,14 +295,9 @@ impl<T: RepoType> HFRepository<T> {
         };
         attempt.emit(0, 0);
         let url = client.download_url(self.repo_type.url_prefix(), &self.repo_path(), file.revision, file.filename)?;
-        let primary = if routed {
-            None
-        } else {
-            Some(self.pinned_source(file, &url, options.allow_plain_http).await?)
-        };
         let root = client.cache_dir();
         let repo = cache::repo_folder_name(&self.repo_path(), self.repo_type.plural());
-        let key = primary.as_ref().map_or(file.sha256, |s| s.etag.as_str());
+        let key = file.git_blob.unwrap_or(file.sha256);
         let blob = cache::blob_path(root, &repo, key);
         let snapshot = cache::snapshot_path(root, &repo, file.revision, file.filename);
         let part = blob.with_file_name(format!("{key}.incomplete"));
@@ -285,17 +312,11 @@ impl<T: RepoType> HFRepository<T> {
             safe_path(root, path, path == &snapshot)?;
         }
         let _guard = cache::acquire_lock(root, &repo, key).await?;
-        let git = (key != file.sha256 && cache::is_commit_hash(key)).then_some(key);
+        let git = file.git_blob;
         let hit = blob.try_exists()? && verify(&blob, file, git, &attempt).await?;
         if !hit {
-            if !routed || !platform::download(client, file, routes, &part, &mut attempt).await? {
-                let resolved = match &primary {
-                    Some(source) => source,
-                    None => &self.pinned_source(file, &url, options.allow_plain_http).await?,
-                };
-                if resolved.etag != key {
-                    return Err(HFError::IntegrityMismatch);
-                }
+            if !routed || !routing::download(client, file, routes, &part, &mut attempt).await? {
+                let resolved = self.pinned_source(file, &url, options.allow_plain_http).await?;
                 if let Some(hash) = resolved.xet.clone().filter(|_| options.use_xet) {
                     attempt = attempt.begin(Phase::Xet, false);
                     attempt.emit(0, 0);
@@ -382,6 +403,28 @@ impl<T: RepoType> HFRepository<T> {
     }
 }
 
+fn check_count(count: usize) -> HFResult<()> {
+    if count > routing::MAX_SOURCES {
+        return Err(HFError::InvalidParameter("at most eight file sources are supported".into()));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "blocking")]
+impl<T: RepoType> crate::HFRepositorySync<T> {
+    /// Blocking counterpart of [HFRepository::download_verified].
+    pub fn download_verified(
+        &self,
+        file: PinnedFile<'_>,
+        options: PinnedOptions,
+        sources: &[FileSource<'_>],
+        observe: impl Fn(Sample) + Send + Sync + 'static,
+    ) -> HFResult<PathBuf> {
+        self.runtime
+            .block_on(self.inner.download_verified(file, options, sources, observe))
+    }
+}
+
 fn safe_path(root: &Path, path: &Path, snapshot: bool) -> HFResult<()> {
     let mut current = root.to_owned();
     let relative = path
@@ -402,42 +445,6 @@ fn safe_path(root: &Path, path: &Path, snapshot: bool) -> HFResult<()> {
         std::fs::create_dir_all(parent)?;
     }
     Ok(())
-}
-
-async fn verify(path: &Path, file: PinnedFile<'_>, git: Option<&str>, attempt: &Attempt) -> HFResult<bool> {
-    let mut input = tokio::fs::File::open(path).await?;
-    if input.metadata().await?.len() != file.size {
-        return Ok(false);
-    }
-    let mut digest = Sha256::new();
-    let mut object = git.map(|_| Sha1::new().chain_update(format!("blob {}\0", file.size)));
-    let mut buf = vec![0; 1024 * 1024];
-    let mut verified = 0;
-    loop {
-        (attempt.observe)(Sample {
-            phase: Phase::Verifying,
-            covered: file.size,
-            durable: file.size,
-            verified,
-            network: attempt.payload(),
-            ..attempt.sample
-        });
-        let n = input.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        verified += n as u64;
-        if verified > file.size {
-            return Ok(false);
-        }
-        digest.update(&buf[..n]);
-        if let Some(git) = object.as_mut() {
-            git.update(&buf[..n]);
-        }
-    }
-    Ok(verified == file.size
-        && hex(&digest.finalize()) == file.sha256
-        && object.is_none_or(|obj| Some(hex(&obj.finalize()).as_str()) == git))
 }
 
 fn publish(blob: &Path, snapshot: &Path) -> HFResult<()> {

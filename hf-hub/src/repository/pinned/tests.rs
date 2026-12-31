@@ -7,7 +7,7 @@ use super::{Phase, PinnedFile, PinnedOptions};
 use crate::HFClient;
 use crate::error::HFError;
 
-const FILE: PinnedFile<'static> = PinnedFile {
+pub(super) const FILE: PinnedFile<'static> = PinnedFile {
     revision: "012345678901234567890123456789abcdefabcd",
     filename: "sub/a b.bin",
     size: 3,
@@ -172,7 +172,7 @@ async fn resume_legacy_then_restart_if_range_ignored() {
 #[tokio::test]
 async fn verify_git_identity_and_reuse_blob_under_lock() {
     let root = tempfile::tempdir().unwrap();
-    let (client, task) = server(root.path(), vec![HEAD, EXACT, HEAD]).await;
+    let (client, task) = server(root.path(), vec![HEAD, EXACT]).await;
     let file = PinnedFile {
         git_blob: Some("f2ba8f84ab5c1bce84a7b441cb1959cfc7093b7f"),
         ..FILE
@@ -218,7 +218,7 @@ async fn invalid_checkpoint_is_preserved_separately() {
 #[tokio::test]
 async fn concurrent_writers_check_the_blob_under_lock() {
     let tmp = tempfile::tempdir().unwrap();
-    let (client, task) = server(tmp.path(), vec![HEAD, HEAD, EXACT]).await;
+    let (client, task) = server(tmp.path(), vec![HEAD, EXACT]).await;
     let model = client.model("team", "name");
     let (a, b) =
         tokio::join!(model.download_pinned(FILE, OPTIONS, |_| {}), model.download_pinned(FILE, OPTIONS, |_| {}));
@@ -279,7 +279,7 @@ async fn abrupt_exit_resumes_only_durable_bytes() {
         file.size - 1,
         file.size
     );
-    let (client, task) = server(tmp.path(), vec![head.clone(), body, head]).await;
+    let (client, task) = server(tmp.path(), vec![head, body]).await;
     let model = client.model("team", "name");
     let path = model.download_pinned(file, OPTIONS, |_| {}).await.unwrap();
     assert_eq!(path, snapshot);
@@ -292,7 +292,7 @@ async fn abrupt_exit_resumes_only_durable_bytes() {
     let second = model.download_pinned(other, OPTIONS, |_| {}).await.unwrap();
     let requests = task.await.unwrap();
     assert!(requests[1].contains("range: bytes=1048576-1048578"));
-    assert!(requests[2].starts_with("head "));
+    assert_eq!(requests.len(), 2);
     std::fs::remove_file(path).unwrap();
     assert_eq!(std::fs::read(second).unwrap(), data.as_bytes());
     assert_eq!(std::fs::read(blob).unwrap(), data.as_bytes());
@@ -445,4 +445,192 @@ async fn live_three_platform_resume() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn sha256_git_object_and_raw_digest_are_distinct() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (id, valid) in [
+        ("c1cf6e465077930e88dc5136641d402f72a229ddd996f627d60e9639eaba35a6", true),
+        (FILE.sha256, false),
+    ] {
+        let (client, server) = server(tmp.path(), vec![HEAD, EXACT]).await;
+        let file = PinnedFile {
+            git_blob: Some(id),
+            ..FILE
+        };
+        let result = client.model("team", "name").download_pinned(file, OPTIONS, |_| {}).await;
+        assert_eq!(result.is_ok(), valid, "{result:?}");
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn reject_sensitive_or_oversized_plans_before_network() {
+    use super::FileSource;
+    let dir = tempfile::tempdir().unwrap();
+    let source = FileSource::Http {
+        url: "http://127.0.0.1:9/?private",
+        sample_sha256: FILE.sha256,
+    };
+    for (token, git_blob, count) in [(Some("test"), None, 1), (None, Some(FILE.revision), 1), (None, None, 9)] {
+        let client = HFClient::builder()
+            .cache_dir(dir.path())
+            .maybe_token(token.map(String::from))
+            .build()
+            .unwrap();
+        let result = client
+            .model("team", "name")
+            .download_verified(PinnedFile { git_blob, ..FILE }, PinnedOptions::default(), &vec![source; count], |_| {
+                panic!("unexpected attempt")
+            })
+            .await;
+        assert!(matches!(result, Err(HFError::InvalidParameter(_))));
+    }
+}
+
+#[tokio::test]
+async fn small_file_skips_candidates_and_uses_primary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (client, task) = server(tmp.path(), vec![HEAD, EXACT]).await;
+    let sources = [super::FileSource::Http {
+        url: client.endpoint(),
+        sample_sha256: FILE.sha256,
+    }];
+    client
+        .model("team", "name")
+        .download_verified(FILE, OPTIONS, &sources, |s| assert!(s.source_index.is_none()))
+        .await
+        .unwrap();
+    assert_eq!(task.await.unwrap().len(), 2);
+}
+
+#[cfg(feature = "blocking")]
+#[test]
+fn blocking_uses_verified_cache_offline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let client = HFClient::builder()
+        .endpoint("http://127.0.0.1:9")
+        .cache_dir(tmp.path())
+        .build()
+        .unwrap();
+    let dir = tmp.path().join("models--team--name/blobs");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(FILE.sha256), b"abc").unwrap();
+    let path = crate::HFClientSync::from_inner(client)
+        .unwrap()
+        .model("team", "name")
+        .download_verified(FILE, PinnedOptions::default(), &[], |s| assert_eq!(s.attempt, 0))
+        .unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"abc");
+}
+
+#[tokio::test]
+async fn direct_urls_race_on_sample_then_resume_without_redirects() {
+    use sha2::{Digest, Sha256};
+
+    use super::routing::{OFFSET, SAMPLE};
+    use super::{FileSource, hex};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let data = vec![42u8; OFFSET as usize + SAMPLE];
+    let sha = hex(&Sha256::digest(&data));
+    let sample = hex(&Sha256::digest(&data[OFFSET as usize..]));
+    let file = PinnedFile {
+        size: data.len() as u64,
+        sha256: &sha,
+        ..FILE
+    };
+    let urls = ["redirect", "bad", "first", "second"].map(|name| format!("{base}/{name}"));
+    let sources = urls.each_ref().map(|url| FileSource::Http {
+        url,
+        sample_sha256: &sample,
+    });
+    let server = tokio::spawn(async move {
+        let mut failed = false;
+        let mut pending = Vec::new();
+        let mut resumed = false;
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            while !buf.ends_with(b"\r\n\r\n") {
+                let Ok(byte) = socket.read_u8().await else { break };
+                buf.push(byte);
+            }
+            if buf.is_empty() {
+                continue;
+            }
+            let text = String::from_utf8(buf).unwrap().to_lowercase();
+            assert!(!text.contains("authorization:"));
+            let path = text.split_whitespace().nth(1).unwrap();
+            let (start, end) = text
+                .split("range: bytes=")
+                .nth(1)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap()
+                .split_once('-')
+                .unwrap();
+            let (start, end) = (start.parse::<usize>().unwrap(), end.parse::<usize>().unwrap());
+            let header = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nConnection: close\r\n\r\n",
+                data.len()
+            );
+            match path {
+                "/redirect" => {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 302 Found\r\nLocation: /forbidden\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    continue;
+                },
+                "/bad" => {
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&vec![0; SAMPLE]).await;
+                    continue;
+                },
+                "/second" if !failed => {
+                    pending.push(socket);
+                    continue;
+                },
+                "/first" if start == 0 => {
+                    socket.write_all(header.as_bytes()).await.unwrap();
+                    socket.write_all(&data[..1024]).await.unwrap();
+                    failed = true;
+                    pending.clear();
+                    continue;
+                },
+                "/first" => assert_eq!(start, OFFSET as usize),
+                "/second" => {
+                    assert_ne!(start, 0);
+                    resumed |= start == 1024;
+                },
+                _ => panic!("unexpected redirect"),
+            }
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.write_all(&data[start..=end]).await.unwrap();
+            if resumed && start == OFFSET as usize {
+                break;
+            }
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let client = HFClient::builder()
+        .endpoint("http://127.0.0.1:9")
+        .cache_dir(dir.path())
+        .download_connections(1)
+        .maybe_token(None)
+        .build()
+        .unwrap();
+    let path = client
+        .model("team", "name")
+        .download_verified(file, OPTIONS, &sources, |s| {
+            if s.phase == Phase::Complete {
+                assert_eq!((s.source_index, s.attempt), (Some(3), 2));
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(path.metadata().unwrap().len(), file.size);
+    server.await.unwrap();
 }

@@ -1,7 +1,3 @@
 [workspace]
-members = ["hf-hub", "hfrs", "benches", "examples", "integration-tests"]
-exclude = ["wasm/smoke", "wasm/tests"]
+members = ["hf-hub"]
 resolver = "2"
-
-[profile.bench]
-debug = true

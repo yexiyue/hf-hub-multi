@@ -1,12 +1,15 @@
 [package]
-name = "talechime-hf-hub"
-version = "1.0.1"
+name = "hf-hub-multi"
+version = "0.1.0"
 edition = "2024"
-description = "TaleChime fork of hf-hub with resumable HTTP and Xet downloads"
+description = "Hugging Face Hub client with verified multi-source downloads, resumable HTTP and Xet transfers"
 license = "Apache-2.0"
-repository = "https://github.com/yexiyue/hf-hub"
-homepage = "https://github.com/yexiyue/hf-hub"
-documentation = "https://docs.rs/talechime-hf-hub"
+repository = "https://github.com/yexiyue/hf-hub-multi"
+readme = "../README.md"
+keywords = ["huggingface", "download", "xet", "mirror", "resume"]
+categories = ["api-bindings", "asynchronous"]
+include = ["src/**", "tests/**", "examples/**", "LICENSE", "README.md", "SOURCE.md", "Cargo.toml", "Cargo.lock"]
+documentation = "https://docs.rs/hf-hub-multi"
 
 [package.metadata.docs.rs]
 features = ["blocking"]
@@ -21,7 +24,7 @@ name = "hf_hub"
 bytes = "1"
 reqwest = { version = "0.13", features = ["json", "stream", "multipart", "query", "charset", "http2", "system-proxy"], default-features = false }
 hyper = "1"
-tokio = { version = "1", features = ["macros", "io-util", "fs", "sync", "rt", "time"] }
+tokio = { version = "1", features = ["macros", "io-util", "sync", "rt", "time"] }
 tokio-retry = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -55,9 +58,10 @@ socks = ["reqwest/socks"]
 tower-http = { version = "0.6.9", default-features = false }
 sha1 = "0.11"
 dunce = "1"
-xet-data = "1.8.2"
-xet-runtime = "1.8.2"
-xet-client = "1.8.2"
+tokio = { version = "1", features = ["fs"] }
+xet-data = { version = "1.8.2", default-features = false }
+xet-runtime = { version = "1.8.2", default-features = false }
+xet-client = { version = "1.8.2", default-features = false }
 tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
@@ -75,3 +79,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "test-util"] }
 serial_test = "3"
 http = "1"
+
+[[example]]
+name = "blocking"
+required-features = ["blocking"]
