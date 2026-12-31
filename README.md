@@ -104,6 +104,8 @@ dd if=weights.safetensors bs=65536 skip=128 count=1 2>/dev/null | shasum -a 256
 - The observer should return quickly. `source_index` identifies a candidate. `network` counts payload **per attempt**, excluding probe traffic and protocol overhead. Xet reports transfer payload when available. `covered`, `durable` and `verified` track file bytes independently.
 - Verified transfers require a native target and a writable cache. Pass the cache directory explicitly for consistent paths across apps.
 
+Retry and checkpoint logs omit request URLs, paths and raw errors. Treat errors returned to your app as sensitive.
+
 ## Development
 
 ```sh

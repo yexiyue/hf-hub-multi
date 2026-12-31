@@ -302,7 +302,7 @@ impl<T: RepoType> HFRepository<T> {
             )
             .await?;
         if resume_from > 0 && response.status() == StatusCode::OK {
-            tracing::warn!(url, resume_from, "server ignored the Range header, downloading from the start");
+            tracing::warn!(resume_from, "server ignored the Range header, downloading from the start");
             return Ok((response, 0));
         }
         Ok((response, resume_from))
@@ -753,7 +753,7 @@ impl<T: RepoType> HFRepository<T> {
         let file_size = match &xet_file_size {
             Some(xet_file_size) => xet_file_size.as_ref().map_or(0, |size| *size),
             None => http_file_size.unwrap_or_else(|| {
-                tracing::warn!(url = %url, "missing or invalid Content-Length/X-Linked-Size header, defaulting file size to 0");
+                tracing::warn!("missing or invalid Content-Length/X-Linked-Size header, defaulting file size to 0");
                 0
             }),
         };
@@ -782,9 +782,9 @@ impl<T: RepoType> HFRepository<T> {
         let snapshot_path = cache::snapshot_path(cache_dir, repo_folder, &commit_hash, &params.filename);
         if snapshot_path.exists() && !force_download {
             if !cache::is_commit_hash(revision)
-                && let Err(error) = cache::write_ref(cache_dir, repo_folder, revision, &commit_hash).await
+                && cache::write_ref(cache_dir, repo_folder, revision, &commit_hash).await.is_err()
             {
-                tracing::debug!(%error, revision, %commit_hash, "failed to update cache ref for existing snapshot");
+                tracing::debug!("failed to update cache ref for existing snapshot");
             }
             params.progress.emit(DownloadEvent::Progress {
                 files: vec![FileProgress {
@@ -802,9 +802,9 @@ impl<T: RepoType> HFRepository<T> {
 
         if snapshot_path.exists() && !force_download {
             if !cache::is_commit_hash(revision)
-                && let Err(error) = cache::write_ref(cache_dir, repo_folder, revision, &commit_hash).await
+                && cache::write_ref(cache_dir, repo_folder, revision, &commit_hash).await.is_err()
             {
-                tracing::debug!(%error, revision, %commit_hash, "failed to update cache ref for existing snapshot");
+                tracing::debug!("failed to update cache ref for existing snapshot");
             }
             params.progress.emit(DownloadEvent::Progress {
                 files: vec![FileProgress {
@@ -1044,56 +1044,61 @@ impl<T: RepoType> HFRepository<T> {
             let filename = filename.clone();
             let repo_folder_ref = &repo_folder;
             head_futs.push(async move {
-                    let url = self
-                        .hf_client
-                        .download_url(self.repo_type.url_prefix(), repo_path_ref, commit_hash_ref, &filename)?;
-                    let resp = self.hf_client.head_with_metadata_redirects(&url, &auth).await?;
-                    // Per-file 404 resilience: write a .no_exist marker and skip
-                    // the file rather than aborting the entire snapshot download.
-                    // This matches the Python huggingface_hub library behavior.
-                    // Alternative: since the file list comes from list_repo_tree
-                    // on a pinned commit, a 404 here is unexpected and could be
-                    // treated as an error instead.
-                    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-                        if let Some(commit) = extract_commit_hash(&resp) {
-                            let no_exist = cache::no_exist_path(cache_dir, repo_folder_ref, &commit, &filename);
-                            if let Some(parent) = no_exist.parent() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
-                            let _ = std::fs::write(&no_exist, b"");
+                let url = self.hf_client.download_url(
+                    self.repo_type.url_prefix(),
+                    repo_path_ref,
+                    commit_hash_ref,
+                    &filename,
+                )?;
+                let resp = self.hf_client.head_with_metadata_redirects(&url, &auth).await?;
+                // Per-file 404 resilience: write a .no_exist marker and skip
+                // the file rather than aborting the entire snapshot download.
+                // This matches the Python huggingface_hub library behavior.
+                // Alternative: since the file list comes from list_repo_tree
+                // on a pinned commit, a 404 here is unexpected and could be
+                // treated as an error instead.
+                if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                    if let Some(commit) = extract_commit_hash(&resp) {
+                        let no_exist = cache::no_exist_path(cache_dir, repo_folder_ref, &commit, &filename);
+                        if let Some(parent) = no_exist.parent() {
+                            let _ = std::fs::create_dir_all(parent);
                         }
-                        return Ok::<_, HFError>(None);
-                    } else if !resp.status().is_success() && !resp.status().is_redirection() {
-                        let context = Box::new(crate::error::HttpErrorContext::from_response(resp).await);
-                        return Err(HFError::Http { context });
+                        let _ = std::fs::write(&no_exist, b"");
                     }
-                    let etag = extract_etag(&resp).ok_or_else(|| {
-                        HFError::malformed_response_at(format!("missing ETag header for {filename}"), url.clone())
-                    })?;
-                    let commit = extract_commit_hash(&resp).unwrap_or_else(|| commit_hash_ref.clone());
-                    let xet_hash = extract_xet_hash(&resp);
-                    let (file_size, size_error) = if xet_hash.is_some() {
-                        match extract_xet_file_size(&resp, &filename) {
-                            Ok(size) => (size, None),
-                            Err(error) => (0, Some(error)),
-                        }
-                    } else {
-                        let size = extract_file_size(&resp).unwrap_or_else(|| {
-                            tracing::warn!(file = %filename, "missing or invalid Content-Length/X-Linked-Size header, defaulting file size to 0");
-                            0
-                        });
-                        (size, None)
-                    };
-                    let location = Some(resp.url().to_string());
-                    let meta = FileMetadataInfo {
-                        filename,
-                        etag,
-                        commit_hash: commit,
-                        xet_hash,
-                        file_size,
-                        location,
-                    };
-                    Ok::<_, HFError>(Some((meta, size_error)))
+                    return Ok::<_, HFError>(None);
+                } else if !resp.status().is_success() && !resp.status().is_redirection() {
+                    let context = Box::new(crate::error::HttpErrorContext::from_response(resp).await);
+                    return Err(HFError::Http { context });
+                }
+                let etag = extract_etag(&resp).ok_or_else(|| {
+                    HFError::malformed_response_at(format!("missing ETag header for {filename}"), url.clone())
+                })?;
+                let commit = extract_commit_hash(&resp).unwrap_or_else(|| commit_hash_ref.clone());
+                let xet_hash = extract_xet_hash(&resp);
+                let (file_size, size_error) = if xet_hash.is_some() {
+                    match extract_xet_file_size(&resp, &filename) {
+                        Ok(size) => (size, None),
+                        Err(error) => (0, Some(error)),
+                    }
+                } else {
+                    let size = extract_file_size(&resp).unwrap_or_else(|| {
+                        tracing::warn!(
+                            "missing or invalid Content-Length/X-Linked-Size header, defaulting file size to 0"
+                        );
+                        0
+                    });
+                    (size, None)
+                };
+                let location = Some(resp.url().to_string());
+                let meta = FileMetadataInfo {
+                    filename,
+                    etag,
+                    commit_hash: commit,
+                    xet_hash,
+                    file_size,
+                    location,
+                };
+                Ok::<_, HFError>(Some((meta, size_error)))
             });
         }
 

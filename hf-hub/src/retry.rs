@@ -106,10 +106,6 @@ fn find_source<T: std::error::Error + 'static>(err: &dyn std::error::Error) -> O
     None
 }
 
-fn err_url(err: &ReqwestError) -> String {
-    err.url().map(|u| u.to_string()).unwrap_or_else(|| "<unknown url>".to_string())
-}
-
 fn is_transient(result: &Result<Response, ReqwestError>) -> bool {
     match result {
         Ok(resp) => is_transient_status(resp.status()),
@@ -151,29 +147,6 @@ async fn sleep(duration: Duration) {
     gloo_timers::future::sleep(duration.min(Duration::from_millis(u32::MAX.into()))).await;
 }
 
-fn log_attempt(attempt: usize, transient: bool, result: &Result<Response, ReqwestError>) {
-    match (transient, result) {
-        (true, Ok(resp)) => {
-            debug!(attempt, url = %resp.url(), status = %resp.status(), "retrying request");
-        },
-        (true, Err(e)) => {
-            debug!(attempt, url = %err_url(e), error = %e, "retrying request");
-        },
-        (false, Ok(resp)) => {
-            debug!(attempt, url = %resp.url(), status = %resp.status(), "request succeeded");
-        },
-        (false, Err(_)) => {},
-    }
-}
-
-fn log_exhausted(max_attempts: usize, result: &Result<Response, ReqwestError>) {
-    let url = match result {
-        Ok(resp) => resp.url().to_string(),
-        Err(e) => err_url(e),
-    };
-    error!(url = %url, max_attempts, "retry exhausted");
-}
-
 type RetryDelays = std::iter::Take<std::iter::Map<ExponentialBackoff, fn(Duration) -> Duration>>;
 
 /// Delay iterator used between retry attempts.
@@ -210,14 +183,16 @@ where
     loop {
         let result = f().await;
         let transient = is_transient(&result);
-        log_attempt(attempt, transient, &result);
+        // Redirect targets and reqwest errors can contain signed URLs.
+        let status = result.as_ref().ok().map(|r| r.status().as_u16());
+        debug!(attempt, transient, status, "request finished");
 
         if !transient {
             return result;
         }
 
         let Some(delay) = delays.next() else {
-            log_exhausted(config.max_attempts, &result);
+            error!(max_attempts = config.max_attempts, status, "retry exhausted");
             return result;
         };
         let requested = result.as_ref().ok().and_then(requested_wait);
@@ -227,7 +202,6 @@ where
             match wait {
                 None => {
                     warn!(
-                        url = %resp.url(),
                         status = %resp.status(),
                         wait_secs = requested.as_secs(),
                         remaining_delays,
@@ -237,7 +211,6 @@ where
                 },
                 Some(_) if requested > delay => {
                     warn!(
-                        url = %resp.url(),
                         status = %resp.status(),
                         wait_secs = requested.as_secs(),
                         "waiting for server-requested delay before retrying"
@@ -278,16 +251,18 @@ impl ResumeBudget {
             HFError::Request { source, url } if is_transient_body_error(&source) => (source, url),
             err => return Err(err),
         };
-        let url_str = url.as_deref().unwrap_or("<unknown url>");
         if bytes_received > self.resumed_from {
             self.delays = delay_strategy(&self.config);
             self.resumed_from = bytes_received;
         }
         let Some(delay) = self.delays.next() else {
-            error!(url = %url_str, max_attempts = self.config.max_attempts, bytes_received, error = %source, "download interrupted, max retries exceeded");
+            error!(
+                max_attempts = self.config.max_attempts,
+                bytes_received, "download interrupted, max retries exceeded"
+            );
             return Err(HFError::Request { source, url });
         };
-        warn!(url = %url_str, bytes_received, error = %source, "download interrupted, resuming");
+        warn!(bytes_received, "download interrupted, resuming");
         sleep(delay).await;
         Ok(())
     }
@@ -323,6 +298,37 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    #[tokio::test]
+    async fn retry_diagnostics_keep_status_without_signed_location() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(file.reopen().unwrap())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let config = RetryConfig {
+            max_attempts: 1,
+            ..Default::default()
+        };
+        let response = retry(&config, || async {
+            use reqwest::ResponseBuilderExt;
+            Ok(http::Response::builder()
+                .url("https://example.invalid/private?signature=hidden".parse().unwrap())
+                .status(429)
+                .body("")
+                .unwrap()
+                .into())
+        })
+        .await
+        .unwrap();
+        assert_eq!(response.status(), 429);
+        drop(guard);
+        let logs = std::fs::read_to_string(file.path()).unwrap();
+        assert!(logs.contains("429") && logs.contains("retry exhausted"));
+        assert!(!logs.contains("example.invalid") && !logs.contains("private") && !logs.contains("hidden"));
+    }
 
     #[test]
     fn status_classification() {

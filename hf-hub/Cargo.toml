@@ -1,6 +1,6 @@
 [package]
 name = "hf-hub-multi"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Hugging Face Hub client with verified multi-source downloads, resumable HTTP and Xet transfers"
 license = "Apache-2.0"
@@ -75,6 +75,7 @@ gloo-timers = { version = "0.3", features = ["futures"] }
 wasm-bindgen-futures = "0.4"
 
 [dev-dependencies]
+tracing-subscriber = "0.3"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "test-util"] }
 serial_test = "3"

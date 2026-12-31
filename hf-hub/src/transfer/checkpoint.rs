@@ -148,9 +148,9 @@ impl Writer {
 }
 impl Drop for Writer {
     fn drop(&mut self) {
-        if let Err(error) = self.save() {
+        if self.save().is_err() {
             self.journal.checkpoint_failed.store(true, Ordering::Relaxed);
-            tracing::error!(%error, "range checkpoint failed");
+            tracing::error!("range checkpoint failed");
         }
     }
 }

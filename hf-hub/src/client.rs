@@ -613,8 +613,8 @@ impl HFClient {
     /// Called by xet call sites when a factory method returns an error.
     /// The generation check ensures that if another thread already replaced
     /// the session, this call is a no-op rather than discarding the fresh one.
-    pub(crate) fn replace_xet_session(&self, generation: u64, err: &xet::error::XetError) {
-        tracing::warn!(error = %err, generation, "replacing cached XetSession");
+    pub(crate) fn replace_xet_session(&self, generation: u64) {
+        tracing::warn!(generation, "replacing cached XetSession");
         let Ok(mut guard) = self.inner.xet_state.lock() else {
             return;
         };
@@ -821,7 +821,7 @@ mod tests {
 
         match session.new_file_download_group() {
             Ok(_) => panic!("expected error after abort"),
-            Err(e) => client.replace_xet_session(generation, &e),
+            Err(_) => client.replace_xet_session(generation),
         }
 
         let (recovered, _) = client.xet_session().unwrap();
@@ -835,7 +835,7 @@ mod tests {
         let (session, generation) = client.xet_session().unwrap();
         session.sigint_abort().unwrap();
 
-        client.replace_xet_session(generation, &xet::error::XetError::KeyboardInterrupt);
+        client.replace_xet_session(generation);
 
         let (recovered, _) = client.xet_session().unwrap();
         assert!(recovered.new_file_download_group().is_ok());
@@ -856,8 +856,8 @@ mod tests {
 
         let group = match session.new_file_download_group() {
             Ok(b) => b,
-            Err(e) => {
-                client.replace_xet_session(generation, &e);
+            Err(_) => {
+                client.replace_xet_session(generation);
                 client
                     .xet_session()
                     .unwrap()
@@ -878,14 +878,14 @@ mod tests {
         session.abort().unwrap();
 
         // First replace succeeds
-        client.replace_xet_session(gen1, &xet::error::XetError::KeyboardInterrupt);
+        client.replace_xet_session(gen1);
 
         // Get the fresh session with a new generation
         let (_fresh, gen2) = client.xet_session().unwrap();
         assert_ne!(gen1, gen2);
 
         // Attempting to replace with the old generation is a no-op
-        client.replace_xet_session(gen1, &xet::error::XetError::KeyboardInterrupt);
+        client.replace_xet_session(gen1);
 
         // The fresh session is still cached
         let (still_fresh, gen3) = client.xet_session().unwrap();

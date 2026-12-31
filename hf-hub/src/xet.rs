@@ -285,14 +285,14 @@ async fn xet_upload_inner(
 ) -> HFResult<Vec<XetFileInfo>> {
     tracing::info!(owner_kind, owner = owner_id, "fetching xet write token");
     let conn = fetch_xet_connection_info(hf_client, &token_url, Some(owner_id), not_found_ctx).await?;
-    tracing::info!(endpoint = conn.endpoint.as_str(), "xet write token obtained, building session");
+    tracing::info!("xet write token obtained, building session");
 
     tracing::info!("building xet upload commit");
     let (session, generation) = hf_client.xet_session()?;
     let commit = match session.new_upload_commit() {
         Ok(b) => b,
-        Err(e) => {
-            hf_client.replace_xet_session(generation, &e);
+        Err(_) => {
+            hf_client.replace_xet_session(generation);
             hf_client
                 .xet_session()?
                 .0
@@ -518,14 +518,14 @@ async fn xet_upload_inner(
 
     tracing::info!(owner_kind, owner = owner_id, "fetching xet write token (wasm)");
     let conn = fetch_xet_connection_info(hf_client, &token_url, Some(owner_id), not_found_ctx).await?;
-    tracing::info!(endpoint = conn.endpoint.as_str(), "xet write token obtained, building session (wasm)");
+    tracing::info!("xet write token obtained, building session (wasm)");
 
     tracing::info!("building xet upload commit (wasm)");
     let (session, generation) = hf_client.xet_session()?;
     let commit = match session.new_upload_commit() {
         Ok(b) => b,
-        Err(e) => {
-            hf_client.replace_xet_session(generation, &e);
+        Err(_) => {
+            hf_client.replace_xet_session(generation);
             hf_client
                 .xet_session()?
                 .0
@@ -704,8 +704,8 @@ impl<T: RepoType> HFRepository<T> {
         let (session, generation) = self.hf_client.xet_session()?;
         let group = match session.new_file_download_group() {
             Ok(b) => b,
-            Err(e) => {
-                self.hf_client.replace_xet_session(generation, &e);
+            Err(_) => {
+                self.hf_client.replace_xet_session(generation);
                 self.hf_client
                     .xet_session()?
                     .0
@@ -772,8 +772,8 @@ impl<T: RepoType> HFRepository<T> {
         let (session, generation) = self.hf_client.xet_session()?;
         let group = match session.new_file_download_group() {
             Ok(b) => b,
-            Err(e) => {
-                self.hf_client.replace_xet_session(generation, &e);
+            Err(_) => {
+                self.hf_client.replace_xet_session(generation);
                 self.hf_client
                     .xet_session()?
                     .0
@@ -904,13 +904,13 @@ impl crate::buckets::HFBucket {
             crate::error::NotFoundContext::Bucket,
         )
         .await?;
-        tracing::info!(endpoint = conn.endpoint.as_str(), "xet download session ready, queuing files");
+        tracing::info!("xet download session ready, queuing files");
 
         let (session, generation) = self.hf_client.xet_session()?;
         let group = match session.new_file_download_group() {
             Ok(b) => b,
-            Err(e) => {
-                self.hf_client.replace_xet_session(generation, &e);
+            Err(_) => {
+                self.hf_client.replace_xet_session(generation);
                 self.hf_client
                     .xet_session()?
                     .0
@@ -1023,8 +1023,8 @@ impl crate::buckets::HFBucket {
         let (session, generation) = self.hf_client.xet_session()?;
         match session.new_download_stream_group() {
             Ok(b) => Ok(b),
-            Err(e) => {
-                self.hf_client.replace_xet_session(generation, &e);
+            Err(_) => {
+                self.hf_client.replace_xet_session(generation);
                 self.hf_client
                     .xet_session()?
                     .0
@@ -1090,8 +1090,8 @@ impl<T: RepoType> HFRepository<T> {
         let (session, generation) = self.hf_client.xet_session()?;
         match session.new_download_stream_group() {
             Ok(b) => Ok(b),
-            Err(e) => {
-                self.hf_client.replace_xet_session(generation, &e);
+            Err(_) => {
+                self.hf_client.replace_xet_session(generation);
                 self.hf_client
                     .xet_session()?
                     .0

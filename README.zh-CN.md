@@ -68,6 +68,8 @@ shasum -a 256 weights.safetensors
 dd if=weights.safetensors bs=65536 skip=128 count=1 2>/dev/null | shasum -a 256
 ```
 
+重试与断点日志省略请求地址、路径和原始错误。宿主仍需对收到的错误脱敏。
+
 ## 验证与发布
 
 ```sh
