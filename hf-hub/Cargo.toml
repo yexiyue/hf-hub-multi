@@ -11,13 +11,15 @@ documentation = "https://docs.rs/talechime-hf-hub"
 [package.metadata.docs.rs]
 features = ["blocking"]
 rustdoc-args = ["--cfg", "docsrs"]
+default-target = "x86_64-unknown-linux-gnu"
+targets = ["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"]
 
 [lib]
 name = "hf_hub"
 
 [dependencies]
 bytes = "1"
-reqwest = { version = "0.13", features = ["json", "stream", "multipart", "query"] }
+reqwest = { version = "0.13", features = ["json", "stream", "multipart", "query", "charset", "http2", "system-proxy"], default-features = false }
 hyper = "1"
 tokio = { version = "1", features = ["macros", "io-util", "fs", "sync", "rt", "time"] }
 tokio-retry = "0.3"
@@ -31,31 +33,45 @@ globset = "0.4"
 base64 = "0.22"
 pathdiff = "0.2"
 percent-encoding = "2"
-tokio-util = { version = "0.7", features = ["io"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
 tracing = "0.1"
-hf-xet = "1.8"
+hf-xet = { version = "1.8.2", default-features = false }
 sha2 = "0.11"
-sha1 = "0.11"
 
 [features]
-default = []
+default = ["rustls-tls"]
 blocking = ["tokio/rt"]
-rustls-tls = ["reqwest/rustls"]
+native-tls = ["reqwest/native-tls", "hf-xet/native-tls"]
+rustls-tls = ["reqwest/rustls", "hf-xet/rustls-tls"]
 socks = ["reqwest/socks"]
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+# Not used directly: raises the floor on reqwest's redirect middleware. Before
+# 0.6.9, tower-http resolved `Location` against the request URI with a strict
+# RFC 3986 parser and silently returned the 3xx unfollowed when the request
+# path contained characters the WHATWG `url` crate leaves unencoded but RFC
+# 3986 forbids (`[`, `]`, `^`, `|`), so downloads of such filenames failed
+# with a bare `302 Found`. reqwest itself only requires 0.6.8.
+tower-http = { version = "0.6.9", default-features = false }
+sha1 = "0.11"
+dunce = "1"
+xet-data = "1.8.2"
+xet-runtime = "1.8.2"
+xet-client = "1.8.2"
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 # `tokio-retry` -> `rand` 0.8 -> `rand_core` 0.6 -> `getrandom` 0.2 transitively
 # needs the `js` feature on wasm32 to compile.
 getrandom = { version = "0.2", features = ["js"] }
+gloo-timers = { version = "0.3", features = ["futures"] }
 wasm-bindgen-futures = "0.4"
 
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
-xet-data = "1.8"
-xet-runtime = "1.8"
-xet-client = "1.8"
-tempfile = "3"
-
 [dev-dependencies]
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "test-util"] }
 serial_test = "3"
-
+http = "1"

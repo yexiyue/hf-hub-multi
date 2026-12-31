@@ -1,12 +1,25 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
-use super::{CachedFileInfo, CachedRepoInfo, CachedRevisionInfo, HFCacheInfo};
+use super::{
+    CacheScanWarning, CachedFileInfo, CachedIncompleteFileInfo, CachedRepoInfo, CachedRevisionInfo, HFCacheInfo,
+    shared_blobs,
+};
+use crate::error::{HFError, HFResult};
+use crate::repository::GitHashAlgorithm;
+
+/// OS-created helper files that `huggingface_hub` skips while scanning.
+const FILES_TO_IGNORE: [&str; 3] = [".DS_Store", "Thumbs.db", "desktop.ini"];
 
 pub(crate) struct CacheLock {
     _file: File,
+}
+
+pub(crate) struct PointerResult {
+    pub(crate) references_blob: bool,
 }
 
 pub(crate) async fn acquire_lock(cache_dir: &Path, repo_folder: &str, etag: &str) -> crate::error::HFResult<CacheLock> {
@@ -57,47 +70,62 @@ pub(crate) async fn read_ref(
     }
 }
 
-/// On Windows, copies the blob instead of creating a symlink because symlinks
-/// require elevated privileges. This means `find_cached_etag` (which uses
-/// `read_link`) cannot determine the cached etag on Windows, effectively
-/// disabling conditional-request (If-None-Match) optimization.
 pub(crate) async fn create_pointer_symlink(
+    _lock: &CacheLock,
     cache_dir: &Path,
     repo_folder: &str,
     commit_hash: &str,
     filename: &str,
     etag: &str,
-) -> crate::error::HFResult<()> {
+    new_blob: bool,
+) -> crate::error::HFResult<PointerResult> {
     let pointer = snapshot_path(cache_dir, repo_folder, commit_hash, filename);
     if let Some(parent) = pointer.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let blob = blob_path(cache_dir, repo_folder, etag);
     let pointer_parent = pointer.parent().unwrap();
-    let relative = pathdiff::diff_paths(&blob, pointer_parent).unwrap_or(blob);
+    let relative = pathdiff::diff_paths(&blob, pointer_parent).unwrap_or_else(|| blob.clone());
     let _ = std::fs::remove_file(&pointer);
+    #[cfg(not(windows))]
+    let _ = new_blob;
 
     #[cfg(not(windows))]
     {
         match std::os::unix::fs::symlink(&relative, &pointer) {
-            Ok(()) => {},
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {},
-            Err(e) => return Err(e.into()),
+            Ok(()) => Ok(PointerResult { references_blob: true }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(PointerResult { references_blob: true }),
+            Err(e) => Err(e.into()),
         }
     }
     #[cfg(windows)]
     {
-        match std::fs::copy(&blob_path(cache_dir, repo_folder, etag), &pointer) {
-            Ok(_) => {},
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {},
-            Err(e) => return Err(e.into()),
+        match std::os::windows::fs::symlink_file(&relative, &pointer) {
+            Ok(()) => Ok(PointerResult { references_blob: true }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(PointerResult {
+                references_blob: pointer.symlink_metadata()?.file_type().is_symlink(),
+            }),
+            Err(_) => create_pointer_without_symlink(&blob, &pointer, new_blob),
         }
     }
-    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn create_pointer_without_symlink(
+    blob: &Path,
+    pointer: &Path,
+    new_blob: bool,
+) -> crate::error::HFResult<PointerResult> {
+    if new_blob {
+        std::fs::rename(blob, pointer)?;
+    } else {
+        std::fs::copy(blob, pointer)?;
+    }
+    Ok(PointerResult { references_blob: false })
 }
 
 pub(crate) fn is_commit_hash(revision: &str) -> bool {
-    revision.len() == 40 && revision.chars().all(|c| c.is_ascii_hexdigit())
+    GitHashAlgorithm::from_object_id(revision).is_some()
 }
 
 /// Build the folder name for the cache layout: `<plural>--<owner>--<name>`.
@@ -155,6 +183,7 @@ fn read_commit_refs(repo_path: &Path) -> HashMap<String, Vec<String>> {
                 if entry_path.is_dir() {
                     stack.push(entry_path);
                 } else if entry_path.is_file()
+                    && !is_ignored_file(&ref_entry.file_name())
                     && let Ok(content) = std::fs::read_to_string(&entry_path)
                 {
                     let commit = content.trim().to_string();
@@ -177,20 +206,49 @@ struct BlobInfo {
     modified: SystemTime,
 }
 
-fn resolve_blob_info(file_path: &Path) -> Result<BlobInfo, String> {
-    let resolved =
-        std::fs::canonicalize(file_path).map_err(|e| format!("Cannot resolve {}: {}", file_path.display(), e))?;
-    let meta =
-        std::fs::metadata(&resolved).map_err(|e| format!("Cannot read blob for {}: {}", file_path.display(), e))?;
+fn is_ignored_file(name: &std::ffi::OsStr) -> bool {
+    FILES_TO_IGNORE.iter().any(|ignored| name == *ignored)
+}
+
+/// Like Python, `blob_path` is the pointer's first symlink hop (normally the repo's
+/// `blobs/<etag>`), not the fully resolved path: with the shared-blob store, that hop is
+/// itself a symlink into `<cache>/blobs/`, and deletion must unlink it rather than the
+/// shared payload. A pointer that is not a symlink (a copy on Windows) is its own blob.
+fn resolve_blob_info(file_path: &Path) -> Result<BlobInfo, CacheScanWarning> {
+    let unresolvable = |e: std::io::Error| CacheScanWarning::UnresolvablePointer {
+        path: file_path.to_path_buf(),
+        source: Arc::new(e),
+    };
+    let is_symlink = std::fs::symlink_metadata(file_path)
+        .map_err(unresolvable)?
+        .file_type()
+        .is_symlink();
+    let blob_path = if is_symlink {
+        let target = std::fs::read_link(file_path).map_err(unresolvable)?;
+        let parent = file_path.parent().unwrap_or(Path::new(""));
+        shared_blobs::normalize(&parent.join(target))
+    } else {
+        file_path.to_path_buf()
+    };
+    let meta = std::fs::metadata(&blob_path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            unresolvable(e)
+        } else {
+            CacheScanWarning::UnreadableBlob {
+                path: file_path.to_path_buf(),
+                source: Arc::new(e),
+            }
+        }
+    })?;
     Ok(BlobInfo {
-        blob_path: resolved,
+        blob_path,
         size: meta.len(),
         accessed: meta.accessed().unwrap_or(SystemTime::UNIX_EPOCH),
         modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
     })
 }
 
-fn scan_snapshot(snap_path: &Path, warnings: &mut Vec<String>) -> Vec<CachedFileInfo> {
+fn scan_snapshot(snap_path: &Path, warnings: &mut Vec<CacheScanWarning>) -> Vec<CachedFileInfo> {
     let mut files = Vec::new();
     let mut stack = vec![snap_path.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -210,8 +268,8 @@ fn scan_snapshot(snap_path: &Path, warnings: &mut Vec<String>) -> Vec<CachedFile
 
                 let blob = match resolve_blob_info(&file_path) {
                     Ok(b) => b,
-                    Err(msg) => {
-                        warnings.push(msg);
+                    Err(warning) => {
+                        warnings.push(warning);
                         continue;
                     },
                 };
@@ -230,25 +288,70 @@ fn scan_snapshot(snap_path: &Path, warnings: &mut Vec<String>) -> Vec<CachedFile
     files
 }
 
-pub(crate) async fn scan_cache_dir(cache_dir: &Path) -> crate::error::HFResult<HFCacheInfo> {
-    let mut repos = Vec::new();
-    let mut warnings = Vec::new();
-    let mut total_size: u64 = 0;
+/// Orphaned `<cache>/*/blobs/*.incomplete` files left by interrupted downloads.
+fn scan_incomplete_files(cache_dir: &Path) -> Vec<CachedIncompleteFileInfo> {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(blobs) = std::fs::read_dir(entry.path().join("blobs")) else {
+            continue;
+        };
+        for blob in blobs.flatten() {
+            let file_path = blob.path();
+            if file_path.extension().is_none_or(|ext| ext != "incomplete") {
+                continue;
+            }
+            if let Ok(meta) = std::fs::metadata(&file_path) {
+                files.push(CachedIncompleteFileInfo {
+                    file_path,
+                    size_on_disk: meta.len(),
+                });
+            }
+        }
+    }
+    files
+}
 
-    let entries = match std::fs::read_dir(cache_dir) {
-        Ok(e) => e,
+pub(crate) async fn scan_cache_dir(cache_dir: &Path) -> HFResult<HFCacheInfo> {
+    let cache_dir = cache_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || scan_cache_dir_blocking(&cache_dir))
+        .await
+        .map_err(|e| HFError::Other(format!("Cache scan task failed: {e}")))?
+}
+
+/// Rewrite `\\?\UNC\server\share\...` (left verbatim by `dunce`) as `\\server\share\...`,
+/// matching Python's `Path.resolve()`.
+fn strip_verbatim_unc_prefix(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|s| s.strip_prefix(r"\\?\UNC\")) {
+        Some(rest) => PathBuf::from(format!(r"\\{rest}")),
+        None => path,
+    }
+}
+
+fn scan_cache_dir_blocking(cache_dir: &Path) -> HFResult<HFCacheInfo> {
+    let cache_dir = match dunce::canonicalize(cache_dir) {
+        Ok(resolved) => strip_verbatim_unc_prefix(resolved),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(HFCacheInfo {
+            return Err(HFError::CacheNotFound {
                 cache_dir: cache_dir.to_path_buf(),
-                repos: vec![],
-                size_on_disk: 0,
-                warnings: vec![],
             });
         },
         Err(e) => return Err(e.into()),
     };
+    if cache_dir.is_file() {
+        return Err(HFError::InvalidParameter(format!(
+            "Scan cache expects a directory but found a file: {}",
+            cache_dir.display()
+        )));
+    }
+    let cache_dir = cache_dir.as_path();
 
-    for entry in entries {
+    let mut repos = Vec::new();
+    let mut warnings = Vec::new();
+
+    for entry in std::fs::read_dir(cache_dir)? {
         let entry = entry?;
         let folder_name = entry.file_name().to_string_lossy().to_string();
         let (repo_type, repo_id) = match parse_repo_folder_name(&folder_name) {
@@ -267,7 +370,7 @@ pub(crate) async fn scan_cache_dir(cache_dir: &Path) -> crate::error::HFResult<H
         if let Ok(snap_entries) = std::fs::read_dir(&snapshots_dir) {
             for snap_entry in snap_entries.flatten() {
                 let snap_path = snap_entry.path();
-                if !snap_path.is_dir() {
+                if is_ignored_file(&snap_entry.file_name()) || !snap_path.is_dir() {
                     continue;
                 }
 
@@ -275,11 +378,11 @@ pub(crate) async fn scan_cache_dir(cache_dir: &Path) -> crate::error::HFResult<H
                 let files = scan_snapshot(&snap_path, &mut warnings);
 
                 let rev_size: u64 = files.iter().map(|f| f.size_on_disk).sum();
-                let rev_last_modified = files
-                    .iter()
-                    .map(|f| f.blob_last_modified)
-                    .max()
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                let rev_last_modified = files.iter().map(|f| f.blob_last_modified).max().unwrap_or_else(|| {
+                    std::fs::metadata(&snap_path)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(SystemTime::UNIX_EPOCH)
+                });
 
                 for f in &files {
                     if f.blob_last_accessed > repo_last_accessed {
@@ -310,8 +413,13 @@ pub(crate) async fn scan_cache_dir(cache_dir: &Path) -> crate::error::HFResult<H
             }
         }
         let repo_size: u64 = unique_blobs.values().sum();
+        if unique_blobs.is_empty()
+            && let Ok(meta) = std::fs::metadata(&repo_path)
+        {
+            repo_last_accessed = meta.accessed().unwrap_or(SystemTime::UNIX_EPOCH);
+            repo_last_modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        }
 
-        total_size += repo_size;
         repos.push(CachedRepoInfo {
             repo_id,
             repo_type,
@@ -324,10 +432,26 @@ pub(crate) async fn scan_cache_dir(cache_dir: &Path) -> crate::error::HFResult<H
         });
     }
 
+    // Per-repo sizes stay logical. The cache-wide total counts each shared payload once,
+    // including store payloads no repo references anymore.
+    let store_marked = shared_blobs::is_marked(cache_dir);
+    let mut physical_blobs: HashMap<PathBuf, u64> = HashMap::new();
+    for file in repos.iter().flat_map(|r| &r.revisions).flat_map(|rev| &rev.files) {
+        if !store_marked || shared_blobs::target(&file.blob_path, cache_dir).is_none() {
+            physical_blobs.insert(file.blob_path.clone(), file.size_on_disk);
+        }
+    }
+    for store_path in shared_blobs::store_blob_paths(cache_dir) {
+        if let Ok(meta) = std::fs::metadata(&store_path) {
+            physical_blobs.insert(store_path, meta.len());
+        }
+    }
+
     Ok(HFCacheInfo {
         cache_dir: cache_dir.to_path_buf(),
         repos,
-        size_on_disk: total_size,
+        size_on_disk: physical_blobs.values().sum(),
+        incomplete_files: scan_incomplete_files(cache_dir),
         warnings,
     })
 }
@@ -337,10 +461,22 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        acquire_lock, blob_path, create_pointer_symlink, is_commit_hash, lock_path, no_exist_path,
-        parse_repo_folder_name, read_commit_refs, read_ref, ref_path, repo_folder_name, scan_cache_dir, snapshot_path,
-        write_ref,
+        acquire_lock, blob_path, create_pointer_symlink, create_pointer_without_symlink, is_commit_hash, lock_path,
+        no_exist_path, parse_repo_folder_name, read_commit_refs, read_ref, ref_path, repo_folder_name, scan_cache_dir,
+        snapshot_path, strip_verbatim_unc_prefix, write_ref,
     };
+    use crate::cache::CacheScanWarning;
+    use crate::error::HFError;
+
+    #[test]
+    fn test_strip_verbatim_unc_prefix() {
+        assert_eq!(
+            strip_verbatim_unc_prefix(PathBuf::from(r"\\?\UNC\server\share\cache")),
+            PathBuf::from(r"\\server\share\cache")
+        );
+        assert_eq!(strip_verbatim_unc_prefix(PathBuf::from(r"\\?\C:\cache")), PathBuf::from(r"\\?\C:\cache"));
+        assert_eq!(strip_verbatim_unc_prefix(PathBuf::from("/var/cache")), PathBuf::from("/var/cache"));
+    }
 
     #[test]
     fn test_repo_folder_name_model_with_org() {
@@ -444,7 +580,8 @@ mod tests {
         let blob = blob_path(cache, "models--gpt2", "abc123");
         std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
         std::fs::write(&blob, b"file content").unwrap();
-        create_pointer_symlink(cache, "models--gpt2", "def456", "config.json", "abc123")
+        let lock = acquire_lock(cache, "models--gpt2", "abc123").await.unwrap();
+        create_pointer_symlink(&lock, cache, "models--gpt2", "def456", "config.json", "abc123", false)
             .await
             .unwrap();
         let pointer = snapshot_path(cache, "models--gpt2", "def456", "config.json");
@@ -462,7 +599,8 @@ mod tests {
         let blob = blob_path(cache, "models--gpt2", "abc123");
         std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
         std::fs::write(&blob, b"nested content").unwrap();
-        create_pointer_symlink(cache, "models--gpt2", "def456", "subdir/model.bin", "abc123")
+        let lock = acquire_lock(cache, "models--gpt2", "abc123").await.unwrap();
+        create_pointer_symlink(&lock, cache, "models--gpt2", "def456", "subdir/model.bin", "abc123", false)
             .await
             .unwrap();
         let pointer = snapshot_path(cache, "models--gpt2", "def456", "subdir/model.bin");
@@ -475,11 +613,51 @@ mod tests {
     }
 
     #[test]
+    fn pointer_fallback_copies_existing_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let blob = dir.path().join("blobs").join("abc123");
+        let pointer = dir.path().join("snapshots").join("def456").join("model.bin");
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(pointer.parent().unwrap()).unwrap();
+        std::fs::write(&blob, b"cached content").unwrap();
+
+        let result = create_pointer_without_symlink(&blob, &pointer, false).unwrap();
+
+        assert!(!result.references_blob);
+        assert_eq!(std::fs::read(&blob).unwrap(), b"cached content");
+        assert_eq!(std::fs::read(&pointer).unwrap(), b"cached content");
+    }
+
+    #[test]
+    fn pointer_fallback_moves_new_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let blob = dir.path().join("models--gpt2").join("blobs").join("abc123");
+        let pointer = dir
+            .path()
+            .join("models--gpt2")
+            .join("snapshots")
+            .join("def456")
+            .join("model.bin");
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(pointer.parent().unwrap()).unwrap();
+        std::fs::write(&blob, b"new content").unwrap();
+
+        let result = create_pointer_without_symlink(&blob, &pointer, true).unwrap();
+
+        assert!(!result.references_blob);
+        assert!(!blob.exists());
+        assert_eq!(std::fs::read(&pointer).unwrap(), b"new content");
+    }
+
+    #[test]
     fn test_is_commit_hash() {
         assert!(is_commit_hash("abc123def456abc123def456abc123def456abcd"));
         assert!(!is_commit_hash("main"));
         assert!(!is_commit_hash("abc123"));
         assert!(!is_commit_hash("xyz123def456abc123def456abc123def456abcd"));
+        assert!(is_commit_hash(&"ab12".repeat(16)));
+        assert!(!is_commit_hash(&"ab12".repeat(15)));
+        assert!(!is_commit_hash(&"xy12".repeat(16)));
     }
 
     #[tokio::test]
@@ -523,9 +701,46 @@ mod tests {
     async fn test_scan_cache_nonexistent_dir() {
         let dir = tempfile::tempdir().unwrap();
         let nonexistent = dir.path().join("does_not_exist");
-        let result = scan_cache_dir(&nonexistent).await.unwrap();
-        assert_eq!(result.repos.len(), 0);
-        assert_eq!(result.size_on_disk, 0);
+        let err = scan_cache_dir(&nonexistent).await.unwrap_err();
+        assert!(matches!(err, HFError::CacheNotFound { cache_dir } if cache_dir == nonexistent));
+    }
+
+    #[tokio::test]
+    async fn test_scan_cache_file_instead_of_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not_a_dir");
+        std::fs::write(&file, b"").unwrap();
+        let err = scan_cache_dir(&file).await.unwrap_err();
+        assert!(matches!(err, HFError::InvalidParameter(_)));
+    }
+
+    #[test]
+    fn test_read_commit_refs_skips_os_helper_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().join("models--gpt2");
+        let refs_dir = repo_path.join("refs");
+        std::fs::create_dir_all(&refs_dir).unwrap();
+        std::fs::write(refs_dir.join("main"), "commit1").unwrap();
+        std::fs::write(refs_dir.join(".DS_Store"), "junk").unwrap();
+
+        let refs = read_commit_refs(&repo_path);
+        assert_eq!(refs.len(), 1);
+        assert!(refs.contains_key("commit1"));
+    }
+
+    #[tokio::test]
+    async fn test_scan_cache_reports_incomplete_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = dir.path().join("models--gpt2").join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::write(blobs.join("abc.incomplete"), b"1234").unwrap();
+        std::fs::write(blobs.join("def"), b"done").unwrap();
+
+        let result = scan_cache_dir(dir.path()).await.unwrap();
+        let expected = dunce::canonicalize(&blobs).unwrap().join("abc.incomplete");
+        assert_eq!(result.incomplete_files.len(), 1);
+        assert_eq!(result.incomplete_files[0].file_path, expected);
+        assert_eq!(result.incomplete_size_on_disk(), 4);
     }
 
     #[cfg(not(windows))]
@@ -604,5 +819,24 @@ mod tests {
         assert!(rev_sizes.iter().all(|&s| s == 100));
         assert_eq!(result.repos[0].size_on_disk, 100);
         assert_eq!(result.size_on_disk, 100);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_scan_broken_pointer_warns() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = std::fs::canonicalize(dir.path()).unwrap();
+        let snap = cache.join("models--org--repo/snapshots/abc123");
+        std::fs::create_dir_all(&snap).unwrap();
+        let pointer = snap.join("model.bin");
+        std::os::unix::fs::symlink("../../blobs/missing", &pointer).unwrap();
+
+        let result = scan_cache_dir(&cache).await.unwrap();
+
+        assert!(result.repos[0].revisions[0].files.is_empty());
+        assert!(matches!(
+            result.warnings.as_slice(),
+            [CacheScanWarning::UnresolvablePointer { path, .. }] if *path == pointer
+        ));
     }
 }

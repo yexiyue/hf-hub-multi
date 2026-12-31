@@ -140,7 +140,8 @@ impl HFBucket {
     /// # Parameters
     ///
     /// - `prefix`: filter results to entries under this prefix.
-    /// - `recursive` (default `false`): traverse subdirectories.
+    /// - `recursive`: traverse subdirectories. Only sent to the Hub when set; when unset the Hub's default applies,
+    ///   which is a recursive listing. Pass `false` to list only the immediate children of `prefix`.
     #[builder(finish_fn = send, derive(Debug, Clone))]
     pub fn list_tree(
         &self,
@@ -148,8 +149,7 @@ impl HFBucket {
         #[builder(into)]
         prefix: Option<String>,
         /// Traverse subdirectories.
-        #[builder(default)]
-        recursive: bool,
+        recursive: Option<bool>,
     ) -> HFResult<impl Stream<Item = HFResult<BucketTreeEntry>> + '_> {
         let bucket_id = self.bucket_id();
         let url_str = format!("{}/api/buckets/{}/tree", self.hf_client.endpoint(), bucket_id);
@@ -159,8 +159,8 @@ impl HFBucket {
         }
 
         let mut query = vec![];
-        if recursive {
-            query.push(("recursive".to_string(), "true".to_string()));
+        if let Some(recursive) = recursive {
+            query.push(("recursive".to_string(), recursive.to_string()));
         }
 
         Ok(self.hf_client.paginate(url, query, None))
@@ -315,7 +315,7 @@ impl HFBucket {
     ///   - `xet_hash` (`String`): xet content hash from a prior xet upload — the bytes must already be in xet storage;
     ///     this call only registers metadata.
     ///   - `size` (`u64`): file size in bytes.
-    ///   - `mtime` (`Option<u64>`): last modification time as a Unix timestamp in seconds.
+    ///   - `mtime` (`Option<u64>`): last modification time as a Unix timestamp in milliseconds.
     ///   - `content_type` (`Option<String>`): MIME type (e.g., `"text/plain"`).
     /// - `delete`: bucket-relative paths to remove from the bucket.
     /// - `copy`: server-side copies into this bucket. Each [`BucketCopyFile`] requires:
@@ -609,11 +609,7 @@ impl HFBucket {
             .map(|(f, xet_info)| {
                 let metadata = std::fs::metadata(&f.local).ok();
                 let size = metadata.as_ref().map(|m| m.len()).or(xet_info.file_size).unwrap_or(0);
-                let mtime = metadata
-                    .as_ref()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs());
+                let mtime = metadata.as_ref().and_then(file_mtime_ms);
 
                 BucketAddFile {
                     path: f.remote.clone(),
@@ -750,7 +746,7 @@ pub struct BucketAddFile {
     pub xet_hash: String,
     /// File size in bytes.
     pub size: u64,
-    /// Last modification time as a Unix timestamp (seconds).
+    /// Last modification time as a Unix timestamp in milliseconds.
     pub mtime: Option<u64>,
     /// MIME content type (e.g., `"text/plain"`, `"application/octet-stream"`).
     pub content_type: Option<String>,
@@ -908,6 +904,15 @@ impl BucketUpload {
             remote: remote.into(),
         }
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn file_mtime_ms(metadata: &std::fs::Metadata) -> Option<u64> {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
 }
 
 /// One file to download via [`HFBucket::download_files`].
@@ -1094,7 +1099,7 @@ impl HFClient {
     }
 }
 
-#[cfg(feature = "blocking")]
+#[cfg(all(feature = "blocking", not(target_family = "wasm")))]
 #[bon]
 impl crate::blocking::HFClientSync {
     /// Blocking counterpart of [`HFClient::create_bucket`]. See the async method for parameters
@@ -1152,7 +1157,7 @@ impl crate::blocking::HFClientSync {
     }
 }
 
-#[cfg(feature = "blocking")]
+#[cfg(all(feature = "blocking", not(target_family = "wasm")))]
 #[bon]
 impl crate::blocking::HFBucketSync {
     /// Blocking counterpart of [`HFBucket::info`].
@@ -1167,10 +1172,10 @@ impl crate::blocking::HFBucketSync {
     pub fn list_tree(
         &self,
         #[builder(into)] prefix: Option<String>,
-        #[builder(default)] recursive: bool,
+        recursive: Option<bool>,
     ) -> HFResult<Vec<BucketTreeEntry>> {
         self.runtime.block_on(async move {
-            let stream = self.inner.list_tree().maybe_prefix(prefix).recursive(recursive).send()?;
+            let stream = self.inner.list_tree().maybe_prefix(prefix).maybe_recursive(recursive).send()?;
             futures::pin_mut!(stream);
             let mut items = Vec::new();
             while let Some(item) = stream.next().await {
@@ -1301,5 +1306,58 @@ mod tests {
             content_type: None,
         };
         assert!(bare.size.is_none() && bare.mtime.is_none() && bare.content_type.is_none());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_file_mtime_ms_returns_milliseconds() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_123);
+        file.as_file().set_modified(mtime).unwrap();
+        let metadata = std::fs::metadata(file.path()).unwrap();
+        assert_eq!(super::file_mtime_ms(&metadata), Some(1_700_000_000_123));
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod list_tree_tests {
+    use futures::TryStreamExt;
+
+    use super::BucketTreeEntry;
+    use crate::test_support::mock_hub;
+
+    const EMPTY_PAGE: &str =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]";
+
+    async fn list_tree_against(request_line: &str, recursive: Option<bool>) {
+        let (client, server) = mock_hub(&[(request_line, EMPTY_PAGE)]).await;
+        let entries: crate::HFResult<Vec<BucketTreeEntry>> = match client
+            .bucket("my-org", "my-bucket")
+            .list_tree()
+            .prefix("data")
+            .maybe_recursive(recursive)
+            .send()
+        {
+            Ok(stream) => stream.try_collect().await,
+            Err(err) => Err(err),
+        };
+        server.abort();
+        let entries = entries.unwrap_or_else(|err| panic!("expected request `{request_line}` to match: {err}"));
+        assert!(entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_tree_omits_the_recursive_flag_by_default() {
+        list_tree_against("GET /api/buckets/my-org/my-bucket/tree/data HTTP/1.1", None).await;
+    }
+
+    #[tokio::test]
+    async fn list_tree_sends_recursive_false_when_set() {
+        list_tree_against("GET /api/buckets/my-org/my-bucket/tree/data?recursive=false HTTP/1.1", Some(false)).await;
+    }
+
+    #[tokio::test]
+    async fn list_tree_sends_recursive_true_when_set() {
+        list_tree_against("GET /api/buckets/my-org/my-bucket/tree/data?recursive=true HTTP/1.1", Some(true)).await;
     }
 }

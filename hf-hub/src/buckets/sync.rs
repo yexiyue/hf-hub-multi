@@ -18,13 +18,12 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use bon::bon;
 use futures::StreamExt;
 use globset::{Glob, GlobMatcher};
 
-use crate::buckets::{BucketTreeEntry, BucketUpload, HFBucket};
+use crate::buckets::{BucketTreeEntry, BucketUpload, HFBucket, file_mtime_ms};
 use crate::error::{HFError, HFResult};
 use crate::progress::{DownloadEvent, EmitEvent, Progress};
 
@@ -184,7 +183,14 @@ fn matches_filters(path: &str, include: &[GlobMatcher], exclude: &[GlobMatcher])
     false
 }
 
-fn list_local_files(root: &Path) -> HFResult<HashMap<String, (u64, f64)>> {
+async fn list_local_files(root: &Path) -> HFResult<HashMap<String, (u64, f64)>> {
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || list_local_files_blocking(&root))
+        .await
+        .map_err(|e| HFError::Other(format!("Local file listing task failed: {e}")))?
+}
+
+fn list_local_files_blocking(root: &Path) -> HFResult<HashMap<String, (u64, f64)>> {
     let mut result = HashMap::new();
     let mut stack = vec![root.to_path_buf()];
 
@@ -207,12 +213,7 @@ fn list_local_files(root: &Path) -> HFResult<HashMap<String, (u64, f64)>> {
                     .join("/");
                 let metadata = std::fs::metadata(&path)?;
                 let size = metadata.len();
-                let mtime_ms = metadata
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as f64)
-                    .unwrap_or(0.0);
+                let mtime_ms = file_mtime_ms(&metadata).map(|ms| ms as f64).unwrap_or(0.0);
                 result.insert(rel_str, (size, mtime_ms));
             }
         }
@@ -739,7 +740,7 @@ impl HFBucket {
 
         match params.direction {
             BucketSyncDirection::Upload => {
-                let all_local = list_local_files(&params.local_path)?;
+                let all_local = list_local_files(&params.local_path).await?;
                 let local_files: HashMap<String, (u64, f64)> = all_local
                     .into_iter()
                     .filter(|(k, _)| matches_filters(k, &include, &exclude))
@@ -752,7 +753,7 @@ impl HFBucket {
             BucketSyncDirection::Download => {
                 std::fs::create_dir_all(&params.local_path)?;
 
-                let all_local = list_local_files(&params.local_path)?;
+                let all_local = list_local_files(&params.local_path).await?;
                 let local_files: HashMap<String, (u64, f64)> = all_local
                     .into_iter()
                     .filter(|(k, _)| matches_filters(k, &include, &exclude))
@@ -861,7 +862,7 @@ impl HFBucket {
     }
 }
 
-#[cfg(feature = "blocking")]
+#[cfg(all(feature = "blocking", not(target_family = "wasm")))]
 #[bon]
 impl crate::blocking::HFBucketSync {
     /// Blocking counterpart of [`HFBucket::sync`]. See the async method for parameters and

@@ -19,10 +19,8 @@ fn prod_sync_api() -> Option<HFClientSync> {
             .build()
             .expect("Failed to create HFClient")
     } else {
-        if std::env::var(HF_TOKEN).is_err() {
-            return None;
-        }
-        HFClientBuilder::new().build().expect("Failed to create HFClient")
+        let token = local_token()?;
+        HFClientBuilder::new().token(token).build().expect("Failed to create HFClient")
     };
     Some(HFClientSync::from_inner(client).expect("Failed to create HFClientSync"))
 }
@@ -36,10 +34,8 @@ fn ci_sync_api() -> Option<HFClientSync> {
             .build()
             .expect("Failed to create HFClient")
     } else {
-        if std::env::var(HF_TOKEN).is_err() {
-            return None;
-        }
-        HFClientBuilder::new().build().expect("Failed to create HFClient")
+        let token = local_token()?;
+        HFClientBuilder::new().token(token).build().expect("Failed to create HFClient")
     };
     Some(HFClientSync::from_inner(client).expect("Failed to create HFClientSync"))
 }
@@ -102,6 +98,19 @@ fn test_sync_dataset_info() {
     let repo = dataset_handle(&client, dataset_repo);
     let info = repo.info().send().unwrap();
     assert_eq!(info.id, dataset_repo);
+}
+
+#[test]
+fn test_sync_repo_type_any_info() {
+    let Some(client) = prod_sync_api() else { return };
+    let kind: RepoTypeAny = "model".parse().unwrap();
+    let (owner, name) = split_id(TEST_MODEL_REPO);
+    let handle = client.repository(kind, owner, name);
+
+    let info = handle.info().send().unwrap();
+    assert_eq!(info.repo_type(), RepoTypeAny::Model);
+    assert_eq!(info.id(), TEST_MODEL_REPO);
+    assert!(info.as_model().is_some());
 }
 
 #[test]

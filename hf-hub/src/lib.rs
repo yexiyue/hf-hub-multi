@@ -41,16 +41,9 @@
 //!
 //! ## Creating a client
 //!
-//! [`HFClient::new()`] resolves configuration from the environment:
-//!
-//! | Variable | Purpose |
-//! |---|---|
-//! | `HF_TOKEN` | Authentication token (preferred source) |
-//! | `HF_TOKEN_PATH` | Path to a file containing the token |
-//! | `HF_ENDPOINT` | Override the Hub base URL |
-//! | `HF_HOME` | Root for Hugging Face state (defaults to `~/.cache/huggingface`) |
-//! | `HF_HUB_CACHE` | Cache directory for downloaded files |
-//! | `HF_HUB_DISABLE_IMPLICIT_TOKEN` | Ignore the ambient `HF_TOKEN`/token file |
+//! [`HFClient::new()`] uses the default Hub endpoint without an authentication token. The
+//! library does not read environment variables; configure credentials, endpoints, and cache
+//! locations explicitly with [`HFClient::builder()`].
 //!
 //! For explicit configuration use [`HFClient::builder()`]:
 //!
@@ -195,7 +188,8 @@
 //! [`HFClientBuilder::cache_enabled(false)`][HFClientBuilder::cache_enabled], or
 //! bypass it per-request by setting `.local_dir(...)` on the download builder.
 //! Use [`HFClient::scan_cache`][crate::HFClient::scan_cache] to inspect what's
-//! cached on disk.
+//! cached on disk, and [`HFCacheInfo::delete_revisions`][crate::cache::HFCacheInfo::delete_revisions]
+//! to free space.
 //!
 //! ## Cargo features
 //!
@@ -213,6 +207,8 @@ pub(crate) mod constants;
 mod error;
 mod pagination;
 mod retry;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod test_support;
 #[cfg(not(target_family = "wasm"))]
 mod transfer;
 
@@ -237,10 +233,11 @@ pub use blocking::{HFBucketSync, HFClientSync, HFRepositorySync};
 #[doc(inline)]
 pub use buckets::HFBucket;
 pub use client::{HFClient, HFClientBuilder, split_id};
-#[doc(hidden)]
-pub use constants::{hf_home, resolve_cache_dir};
 pub use error::{HFError, HFResult, XetOperation};
 #[doc(inline)]
 pub use repository::{
     HFRepository, RepoType, RepoTypeAny, RepoTypeDataset, RepoTypeKernel, RepoTypeModel, RepoTypeSpace,
 };
+
+/// Version of the `hf-hub` crate.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

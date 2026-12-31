@@ -285,7 +285,7 @@ impl<T: RepoType> HFRepository<T> {
             safe_path(root, path, path == &snapshot)?;
         }
         let _guard = cache::acquire_lock(root, &repo, key).await?;
-        let git = cache::is_commit_hash(key).then_some(key);
+        let git = (key != file.sha256 && cache::is_commit_hash(key)).then_some(key);
         let hit = blob.try_exists()? && verify(&blob, file, git, &attempt).await?;
         if !hit {
             if !routed || !platform::download(client, file, routes, &part, &mut attempt).await? {
