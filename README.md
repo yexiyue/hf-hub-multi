@@ -1,282 +1,118 @@
-# talechime-hf-hub
+<div align="center">
 
-Unofficial TaleChime fork of hf-hub 1.0.0 with resumable HTTP and Xet downloads.
-See [SOURCE.md](SOURCE.md) for provenance and changes. The Rust library name remains `hf_hub`.
+# hf-hub-multi
 
-```toml
-hf-hub = { package = "talechime-hf-hub", version = "1.0.1", features = ["rustls-tls"] }
-```
+**One verified file, even when the source changes.**
 
-## Upstream documentation
+[![Crates.io](https://img.shields.io/crates/v/hf-hub-multi?color=147d68)](https://crates.io/crates/hf-hub-multi)
+[![API](https://docs.rs/hf-hub-multi/badge.svg)](https://docs.rs/hf-hub-multi)
+[![CI](https://github.com/yexiyue/hf-hub-multi/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/yexiyue/hf-hub-multi/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/yexiyue/hf-hub-multi/blob/main/LICENSE)
 
-# hf-hub
+[简体中文](https://github.com/yexiyue/hf-hub-multi/blob/main/README.zh-CN.md) ·
+[Async example](https://github.com/yexiyue/hf-hub-multi/blob/main/hf-hub/examples/verified.rs) ·
+[Blocking example](https://github.com/yexiyue/hf-hub-multi/blob/main/hf-hub/examples/blocking.rs) ·
+[Source history](https://github.com/yexiyue/hf-hub-multi/blob/main/hf-hub/SOURCE.md)
 
-Rust client for the [Hugging Face Hub API](https://huggingface.co/docs/hub/api).
+</div>
 
-`hf-hub` provides a typed, ergonomic interface for interacting with the Hugging Face Hub from Rust. It is the Rust equivalent of the Python [`huggingface_hub`](https://github.com/huggingface/huggingface_hub) library.
+A Rust Hub client for applications that ship a trusted model manifest. Keep your existing
+`hf_hub` imports and choose extra sources per weight. A failed transfer can continue from
+saved ranges on another provider, with one final SHA-256 check before the snapshot becomes visible.
 
-Both an **async** interface (`HFClient`, on by default) and a **synchronous** interface (`HFClientSync`, enabled via the `blocking` feature) are provided. The two mirror each other method-for-method.
+| API | Where requests go |
+| --- | --- |
+| `download_file().filename(…).send()` | Your configured Hub and its normal storage backends |
+| `download_verified` with an empty source list | The Hub, with a pinned revision, length and content digest |
+| `download_verified` with candidates | ModelScope, GitCode, Modelers or direct HTTP(S), then the Hub |
 
-## Features
-
-- **Repository operations** — query model, dataset, and space metadata; create, delete, update, and move repositories
-- **File operations** — upload files and folders, download files, list repository trees, check file existence
-- **Commit operations** — create commits with multiple file operations, list commit history, view diffs between revisions
-- **Branch and tag management** — create and delete branches and tags, list refs
-- **User and organization info** — whoami, user profiles, organization details, followers
-- **Streaming pagination** — async list endpoints return `impl Stream<Item = Result<T>>` for lazy, memory-efficient iteration; blocking counterparts collect into `Vec<T>`
-- **Bucket operations** — create, delete, list, and move buckets; upload, download, and delete files within buckets
-- **Xet high-performance transfers** — support for Hugging Face's Xet storage backend
-- **Download progress** — Xet aggregate events report network transfer bytes/rate separately from file reconstruction;
-  see [`examples/progress.rs`](examples/progress.rs) for a callback implementation.
-- **Async or blocking** — use `HFClient` with your own tokio runtime, or `HFClientSync` for synchronous callers (requires the `blocking` feature)
-
-## Installation
-
-Add to your `Cargo.toml`:
+## Install
 
 ```toml
 [dependencies]
-hf-hub = "1.0.0"
+hf-hub = { package = "hf-hub-multi", version = "0.1" }
+tokio = { version = "1", features = ["macros", "rt"] }
 ```
 
-To use the synchronous interface, enable the `blocking` feature:
+The alias keeps the import path. This independent distribution follows the upstream **1.x**
+client API. Code using the older `api::tokio::Api` interface needs migration.
+Rustls is enabled by default. Add `blocking` for synchronous handles.
 
-```toml
-[dependencies]
-hf-hub = { version = "1.0.0", features = ["blocking"] }
-```
+## Try one file
 
-## CLI Installation
-
-The `hfrs` command-line tool provides a terminal interface to the Hub. Install it with:
+Run from this repository. The first run downloads about 88 MB of public weights.
+Both examples use the same cache. Set `HF_HUB_CACHE` to an absolute directory to share it.
 
 ```sh
-cargo install --git https://github.com/huggingface/hf-hub.git hfrs
+cargo run --example verified
+cargo run --features blocking --example blocking
 ```
 
-This builds in release mode by default. Once installed, run `hfrs --help` to see available commands.
+The [example manifest](https://github.com/yexiyue/hf-hub-multi/blob/main/hf-hub/examples/support/mod.rs)
+lists all three platforms. Here is the same file with just one alternate source.
 
-## Quick Start
+```rust
+use hf_hub::{HFClient, HFResult};
+use hf_hub::repository::pinned::{FileSource, PinnedFile, Platform, PlatformFile};
 
-### Async
-
-```rust,no_run
-use hf_hub::HFClient;
-
-#[tokio::main]
-async fn main() -> hf_hub::HFResult<()> {
-    let client = HFClient::new()?;
-
-    // Get model info
-    let Ok(info) = client.model("openai-community", "gpt2").info().send().await else {
-        unreachable!("handle type guarantees the Model variant");
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> HFResult<()> {
+    let client = HFClient::builder()
+        .cache_dir(std::env::current_dir()?.join(".cache/huggingface/hub"))
+        .maybe_token(None)
+        .build()?;
+    let repo = client.model("OpenMOSS-Team", "MOSS-Audio-Tokenizer-Nano");
+    let file = PinnedFile {
+        revision: "6aa02b01e445cc585582cf0ba480bc3ea6c8dd68",
+        filename: "model-00001-of-00001.safetensors",
+        size: 87_922_568,
+        sha256: "34d9880d805eecb21bde975202b1c256dbd0eb98c8680b9d3aeffd2bc6ac2f67",
+        git_blob: None,
     };
-
-    println!("Model: {} (downloads: {:?})", info.id, info.downloads);
-
+    let sources = [FileSource::Platform(PlatformFile {
+        platform: Platform::ModelScope,
+        repo: "openmoss/MOSS-Audio-Tokenizer-Nano",
+        revision: "69915402104d7b86c89867be84e677bc173d5714",
+        filename: file.filename,
+        sample_sha256: "bb613e30a99d43c4e750d8ecf11e6a37da0612bb114522fcf9f135fa1d9e07c3",
+    })];
+    let path = repo.download_verified(file, Default::default(), &sources, |_| {}).await?;
+    println!("{}", path.display());
     Ok(())
 }
 ```
 
-### Blocking
+## How a source earns a download
 
-Requires the `blocking` feature. `HFClientSync` manages a dedicated tokio runtime internally, so callers do not need their own.
+1. **Check the cache.** Lock the original Hub blob and verify any existing bytes locally.
+2. **Race a sample.** Up to eight caller-approved candidates compete for a 64 KiB range at offset 8 MiB. The first valid `206` with the expected size, range and sample digest wins. Smaller files go straight to the primary.
+3. **Resume under the same lock.** Four shared range slots write 4 MiB chunks. On interruption the next eligible provider reuses durable prefixes. The primary can use Xet and fall back to HTTP. Drop the async future to cancel.
+4. **Verify and publish.** Check the complete file size and raw SHA-256. Git blobs additionally require the Git object ID including its header. Integrity and disk failures stop the transfer.
 
-```rust,ignore
-use hf_hub::HFClientSync;
+To generate manifest values from **a trusted local copy**, run the following commands.
 
-fn main() -> hf_hub::HFResult<()> {
-    let client = HFClientSync::new()?;
-
-    let Ok(info) = client.model("openai-community", "gpt2").info().send() else {
-        unreachable!("handle type guarantees the Model variant");
-    };
-    println!("Model: {} (downloads: {:?})", info.id, info.downloads);
-
-    Ok(())
-}
+```sh
+shasum -a 256 weights.safetensors
+dd if=weights.safetensors bs=65536 skip=128 count=1 2>/dev/null | shasum -a 256
 ```
 
-The blocking handles (`HFClientSync`, `HFRepositorySync`, `HFSpaceSync`, `HFBucketSync`) mirror their async counterparts method-for-method. See the `blocking_*` examples in `examples/` for runnable programs.
+### Trust and progress
 
-## Usage Examples
+- Supply immutable revisions and verified mappings yourself. No catalog service or private CDN is required. Coverage and availability vary by file.
+- Alternative sources require explicit anonymous mode (`.maybe_token(None)`) and a non-Git weight. For private or gated content keep the source list empty. Candidate requests reveal the requested object to the provider.
+- Use `FileSource::Http { url, sample_sha256 }` for a final, trusted URL. Prefer HTTPS. Direct links never follow redirects. Keep signed URLs out of logs. `allow_plain_http` separately permits an anonymous primary that lacks Hub metadata.
+- The observer should return quickly. `source_index` identifies a candidate. `network` counts payload **per attempt**, excluding probe traffic and protocol overhead. Xet reports transfer payload when available. `covered`, `durable` and `verified` track file bytes independently.
+- Verified transfers require a native target and a writable cache. Pass the cache directory explicitly for consistent paths across apps.
 
-### List models by author
+## Development
 
-```rust,no_run
-use futures::StreamExt;
-use hf_hub::HFClient;
-
-#[tokio::main]
-async fn main() -> hf_hub::HFResult<()> {
-    let client = HFClient::new()?;
-
-    let stream = client
-        .list_models()
-        .author("meta-llama")
-        .limit(5_usize)
-        .send()?;
-    futures::pin_mut!(stream);
-
-    while let Some(model) = stream.next().await {
-        let model = model?;
-        println!("{}", model.id);
-    }
-
-    Ok(())
-}
+```sh
+cargo test --locked --features blocking
+cargo test --locked --features blocking --lib live_three_platform_resume -- --ignored --nocapture
 ```
 
-### Work with a repository handle
+Only the second command contacts public model providers. Release tags run tests on Linux,
+macOS and Windows. GitHub Actions publishes from a matching tag on the main branch.
 
-```rust,no_run
-use hf_hub::HFClient;
-
-#[tokio::main]
-async fn main() -> hf_hub::HFResult<()> {
-    let client = HFClient::new()?;
-    let repo = client.model("openai-community", "gpt2");
-
-    let Ok(model_info) = repo.info().send().await else {
-        println!("error, not a model");
-        return Ok(());
-    };
-    println!("Model: {}", model_info.id);
-
-    let exists = repo.file_exists().filename("config.json").send().await?;
-
-    println!("config.json exists: {exists}");
-    Ok(())
-}
-```
-
-### Download a file
-
-```rust,no_run
-use std::path::PathBuf;
-use hf_hub::HFClient;
-
-#[tokio::main]
-async fn main() -> hf_hub::HFResult<()> {
-    let client = HFClient::new()?;
-    let repo = client.model("openai-community", "gpt2");
-
-    let path = repo
-        .download_file()
-        .filename("config.json")
-        .local_dir(PathBuf::from("/tmp/hf-downloads"))
-        .send()
-        .await?;
-
-    println!("Downloaded to: {}", path.display());
-    Ok(())
-}
-```
-
-### Upload a file
-
-```rust,no_run
-use hf_hub::HFClient;
-use hf_hub::repository::AddSource;
-
-#[tokio::main]
-async fn main() -> hf_hub::HFResult<()> {
-    let client = HFClient::new()?;
-    let repo = client.model("your-username", "your-repo");
-
-    let commit = repo
-        .upload_file()
-        .source(AddSource::Bytes(b"Hello, world!".to_vec().into()))
-        .path_in_repo("greeting.txt")
-        .commit_message("Add greeting file")
-        .send()
-        .await?;
-
-    println!("Committed: {:?}", commit.commit_oid);
-    Ok(())
-}
-```
-
-### Create a repository
-
-```rust,no_run
-use hf_hub::{HFClient, RepoTypeDataset};
-
-#[tokio::main]
-async fn main() -> hf_hub::HFResult<()> {
-    let client = HFClient::new()?;
-
-    let url = client
-        .create_repository()
-        .repo_type(RepoTypeDataset)
-        .repo_id("your-username/new-model")
-        .private(true)
-        .exist_ok(true)
-        .send()
-        .await?;
-
-    println!("Repository URL: {}", url.url);
-    Ok(())
-}
-```
-
-## Authentication and configuration
-
-`hf-hub` does not read environment variables. `HFClient::new()` uses the public Hub endpoint
-without authentication and caches files in `.cache/huggingface/hub` relative to the current
-working directory. Configure a token, endpoint, or cache location explicitly with
-`HFClient::builder()`:
-
-```rust,no_run
-use hf_hub::HFClient;
-
-let client = HFClient::builder()
-    .token("hf_xxx")
-    .endpoint("https://huggingface.co")
-    .cache_dir("/tmp/hf-cache")
-    .build()?;
-# Ok::<(), hf_hub::HFError>(())
-```
-
-The `hfrs` CLI continues to support its existing environment-based configuration.
-
-## Error Handling
-
-All fallible operations return `Result<T, HFError>`. The `HFError` enum provides structured variants for common failure modes:
-
-- `HFError::AuthRequired` — 401 response, token is missing or invalid
-- `HFError::RepoNotFound` — repository does not exist or is inaccessible
-- `HFError::BucketNotFound` — bucket does not exist or is inaccessible
-- `HFError::EntryNotFound` — file or path does not exist in the repository or bucket
-- `HFError::RevisionNotFound` — branch, tag, or commit does not exist
-- `HFError::Forbidden` — 403 response, insufficient permissions
-- `HFError::Conflict` — 409 response, resource already exists or conflicts
-- `HFError::RateLimited` — 429 response, too many requests
-- `HFError::Http` — other HTTP errors with status code, URL, and response body
-
-## WebAssembly support
-
-`hf-hub` compiles for `wasm32-unknown-unknown`. On wasm the API surface is
-the same call shape as native — `client.model(owner, name).download_file_stream()…send().await` —
-but only the streaming download path is wired up; methods that touch the
-filesystem (`download_file`, `snapshot_download`, `upload_file`, the
-`cache` and `buckets` modules, the `blocking` wrappers) are gated behind
-`#[cfg(not(target_family = "wasm"))]`. Pure-HTTP modules (`repository`,
-`spaces`, `users`) and HTTP-only methods on `HFRepository` (`exists`,
-`info`, `list_*`, etc.) are exposed on both targets.
-
-Verify locally with `./scripts/verify_wasm.sh`. CI runs the same check in
-the `wasm` job of `.github/workflows/rust.yml`. The `wasm/smoke/` crate is a
-tiny `wasm-bindgen` library that exercises the wasm-safe surface end-to-end
-(see `wasm/smoke/src/lib.rs`).
-
-When modifying `client`, `error`, `retry`, `xet`, or
-`repository/download.rs`, keep the wasm build green — reqwest's wasm
-backend has a reduced API (no `is_connect`, no `redirect()` policy) and
-its streams are `!Send`, and filesystem APIs must stay behind
-`#[cfg(not(target_family = "wasm"))]` gates.
-
-## License
-
-Apache-2.0
+Licensed under Apache-2.0. Based on [huggingface/hf-hub](https://github.com/huggingface/hf-hub/tree/90ecc8b43be43eab2dee73ca5d717c948b1db2d7)
+with independent changes. This project is unaffiliated with Hugging Face.
